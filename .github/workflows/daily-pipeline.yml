@@ -58,16 +58,22 @@ jobs:
           # missed runs. --resume keeps it cheap (skips days already filled).
           echo "start=$(date -u -d "$AS_OF - 10 days" +%F)" >> "$GITHUB_OUTPUT"
 
-      # ----- Step 1: point-in-time market cap (fdr close x shares) -----
-      # Uses the PIT-correct fdr source (genuine daily close x share count),
-      # NOT the old --source snapshot (current listing), which is not
-      # point-in-time and caused every stock to be excluded under the PIT
-      # guard. KRX/pykrx is blocked from GitHub runners, so fdr is the source.
-      - name: Ingest marcap (PIT, fdr)
+      # ----- Step 1: point-in-time market cap (FinanceData/marcap dataset) -----
+      # Source switched fdr -> historical (Aug 2026): Naver's fchart endpoint
+      # (which fdr.DataReader uses for daily prices) now blocks GitHub-runner
+      # IPs, the same way KRX/pykrx already did — every per-ticker fetch hung
+      # until timeout and zero rows were written. The FinanceData/marcap
+      # GitHub dataset is PIT-correct (genuine KRX daily marcap), updates
+      # every KRX trading day (verified through 2026-08-03), is served from
+      # raw.githubusercontent.com (always reachable from runners), and the
+      # loader already handles its parquet format. One bulk download per run
+      # instead of 2,500 per-ticker HTTP calls, so this step now takes
+      # minutes, not an hour.
+      - name: Ingest marcap (PIT, FinanceData/marcap)
         working-directory: scripts/python
-        timeout-minutes: 60
+        timeout-minutes: 30
         run: |
-          python -u ingest_marcap.py --source fdr \
+          python -u ingest_marcap.py --source historical \
             --universe "$UNIVERSE" \
             --start-date "${{ steps.date.outputs.start }}" \
             --end-date "${{ steps.date.outputs.as_of }}" \
