@@ -1016,25 +1016,49 @@ def run_fdr_range(conn, ticker_filter, start_date, end_date,
     tickers = list(ticker_filter) if ticker_filter else sorted(shares_map.keys())
     db_fallback = _db_shares_map(conn, tickers)
 
-    # Resume: skip tickers that already have good marcap_historical coverage
-    # in the range (>=90% of the best-covered ticker's day count).
+    # Resume: skip tickers that are already covered *through the latest
+    # trading day fdr actually has data for*. We learn that reference date
+    # by fetching one liquid ticker (Samsung Electronics) first.
+    #
+    # NOTE: the old heuristic ("count >= 90% of the best-covered ticker's
+    # count in the window") deadlocked on daily runs: on a new trading day
+    # no ticker has the new day's row yet, so every ticker matched the
+    # best-covered one and everything was skipped — data froze on the last
+    # fully-ingested date. Anchoring on fdr's own latest available date
+    # fixes that: tickers are only skipped once they have the newest row.
     skip = set()
     if resume:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT ticker, COUNT(*) FROM daily_prices
-            WHERE ticker = ANY(%s::text[]) AND source = 'marcap_historical'
-              AND market_cap IS NOT NULL AND date BETWEEN %s AND %s
-            GROUP BY ticker
-        """, (tickers, start_date, end_date))
-        counts = {r[0]: r[1] for r in cur.fetchall()}
-        cur.close()
-        if counts:
-            expected = max(counts.values())
-            if expected > 0:
-                skip = {t for t, c in counts.items() if c >= 0.9 * expected}
-                print("  Resume: skipping {0} tickers already covered".format(
-                    len(skip)), flush=True)
+        ref_dates = []
+        try:
+            ref_px = fdr.DataReader("005930", start_date, end_date)
+            if ref_px is not None and len(ref_px) > 0:
+                ref_px = ref_px.reset_index()
+                ref_date_col = next((c for c in ("Date", "index", "date")
+                                     if c in ref_px.columns), ref_px.columns[0])
+                ref_dates = sorted(
+                    pd.to_datetime(ref_px[ref_date_col]).dt.strftime("%Y-%m-%d"))
+        except Exception as e:
+            print("  Resume: reference fetch failed ({0}); "
+                  "no tickers skipped".format(str(e)[:60]), flush=True)
+        if ref_dates:
+            ref_max = ref_dates[-1]
+            expected = len(ref_dates)
+            print("  Resume: fdr has {0} trading days in range, "
+                  "latest {1}".format(expected, ref_max), flush=True)
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT ticker, COUNT(*),
+                       COUNT(*) FILTER (WHERE date = %s) AS has_latest
+                FROM daily_prices
+                WHERE ticker = ANY(%s::text[]) AND source = 'marcap_historical'
+                  AND market_cap IS NOT NULL AND date BETWEEN %s AND %s
+                GROUP BY ticker
+            """, (ref_max, tickers, start_date, end_date))
+            skip = {r[0] for r in cur.fetchall()
+                    if r[2] > 0 and r[1] >= 0.9 * expected}
+            cur.close()
+            print("  Resume: skipping {0} tickers already covered through "
+                  "{1}".format(len(skip), ref_max), flush=True)
 
     total_ins = total_upd = total_proc = 0
     done_tickers = 0

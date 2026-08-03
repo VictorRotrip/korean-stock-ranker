@@ -23,7 +23,7 @@ on:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
 
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -65,6 +65,7 @@ jobs:
       # guard. KRX/pykrx is blocked from GitHub runners, so fdr is the source.
       - name: Ingest marcap (PIT, fdr)
         working-directory: scripts/python
+        timeout-minutes: 60
         run: |
           python -u ingest_marcap.py --source fdr \
             --universe "$UNIVERSE" \
@@ -104,13 +105,23 @@ jobs:
       # ----- Step 4: DART new filings (current year, annual + quarterlies) -----
       # `--resume` skips filings already in financial_statements so this runs
       # quickly most days. Only picks up newly-filed reports.
+      # timeout-minutes here is load-bearing: without it, a slow DART pass
+      # runs into the JOB-level timeout, which kills the whole job and the
+      # factor/ranking steps never execute (this is what froze rankings on
+      # 2026-06-19 for six weeks). With a step-level timeout the step is
+      # cancelled, continue-on-error kicks in, and the pipeline proceeds.
+      # ingest_dart.py also now gates report codes whose filing window
+      # hasn't opened yet (e.g. FY2026 annual during 2026), which removes
+      # ~hours of pointless "no report" polling per run.
       - name: Ingest new DART filings
         working-directory: scripts/python
+        timeout-minutes: 45
         run: |
           python -u ingest_dart.py \
             --universe "$UNIVERSE" \
             --years "${{ steps.date.outputs.year }}" \
             --reports 11011,11013,11012,11014 \
+            --rate-limit 0.5 \
             --resume
         continue-on-error: true   # rate-limit failures shouldn't kill the run
 
@@ -119,6 +130,7 @@ jobs:
       # just those periods, stamping corrected_at so the UI can flag them.
       - name: Refresh corrected DART filings
         working-directory: scripts/python
+        timeout-minutes: 20
         run: python -u refresh_corrections.py --days 14
         continue-on-error: true
 

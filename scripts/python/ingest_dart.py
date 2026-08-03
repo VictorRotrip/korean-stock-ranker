@@ -42,7 +42,7 @@ import urllib.request
 import urllib.error
 import zipfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from io import BytesIO
 
 # Windows console UTF-8 fix
@@ -1679,6 +1679,37 @@ if __name__ == "__main__":
         if args.quarterly:
             report_codes += ["11013", "11012", "11014"]
 
+    # --- Filing-window gate ---------------------------------------------
+    # Skip (year, report_code) combos whose filing window hasn't opened
+    # yet, so daily cron runs don't burn hours asking DART about reports
+    # that cannot exist (e.g. FY-N annual during year N, or Q3 in August).
+    # Earliest-availability dates (Dec fiscal year, conservative):
+    #   Q1 (11013): period ends Mar 31  -> from Apr 1 of that year
+    #   Q2 (11012): period ends Jun 30  -> from Jul 1 of that year
+    #   Q3 (11014): period ends Sep 30  -> from Oct 1 of that year
+    #   Annual (11011): FY ends Dec 31  -> from Jan 1 of the NEXT year
+    # Cost of a rare false skip is one cycle's delay; refresh_corrections
+    # and later runs pick it up.
+    _EARLIEST = {
+        "11013": lambda y: date(y, 4, 1),
+        "11012": lambda y: date(y, 7, 1),
+        "11014": lambda y: date(y, 10, 1),
+        "11011": lambda y: date(y + 1, 1, 1),
+    }
+    unfiled_combos = set()
+    _today = date.today()
+    for _y in years:
+        for _rc in report_codes:
+            fn = _EARLIEST.get(_rc)
+            if fn and _today < fn(_y):
+                unfiled_combos.add((_y, _rc))
+    if unfiled_combos:
+        pretty = ", ".join(sorted(
+            "{0}/{1}".format(y, REPORT_TYPES[rc]["label"])
+            for y, rc in unfiled_combos))
+        print("  Filing-window gate: skipping not-yet-filed combos: {0}".format(
+            pretty), flush=True)
+
     # ---------------- DEBUG MODE: per-report deep-dive ----------------
     # Runs the diagnostic helper for every (ticker, year, report_code)
     # combination. Does NOT write to the database. Exits before any normal
@@ -1794,6 +1825,12 @@ if __name__ == "__main__":
                     call_number += 1
                     label = REPORT_TYPES[report_code]["label"]
                     prefix = "[{}/{}]".format(call_number, total_calls)
+
+                    # Skip combos whose filing window hasn't opened yet
+                    # (silently: this can be thousands of lines otherwise).
+                    if (year, report_code) in unfiled_combos:
+                        cnt_skipped_existing += 1
+                        continue
 
                     # Skip if already ingested
                     if (ticker, year, report_code) in already_ingested:
