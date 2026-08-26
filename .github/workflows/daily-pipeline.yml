@@ -1,18 +1,26 @@
-name: Daily pipeline
+name: Monthly pipeline
 
 # Runs the full ingest + ranking pipeline on GitHub's runners, writes
 # everything to Supabase. Vercel ISR cache (revalidate=3600) picks up the
 # new data within ~1 hour automatically — no explicit revalidation call
 # required.
 #
-# Schedule: 11:00 UTC weekdays = 20:00 KST, ~4.5h after KRX close (15:30 KST).
-# This gives marcap time to publish the day's snapshot before we ingest.
+# Schedule: 11:00 UTC on the 1st of the month = 20:00 KST, ~4.5h after KRX
+# close (15:30 KST), so marcap has published the day's snapshot before we
+# ingest. Was every weekday until Aug 2026; monthly is enough for a monthly
+# rebalance and cut ~2,360 runner-minutes a month to roughly 150.
 #
-# Also runnable manually via the Actions tab → "Daily pipeline" → "Run workflow".
+# The 1st lands on a weekend 2 in 7 months, and KRX has no snapshot for those
+# dates, which would sink the ranking through its coverage gates. The AS_OF
+# step therefore rolls back to the preceding Friday. Korean public holidays
+# are not in that calendar — if a run lands on one, re-run it by hand with
+# the as_of_date input.
+#
+# Also runnable manually via the Actions tab → "Monthly pipeline" → "Run workflow".
 
 on:
   schedule:
-    - cron: '0 11 * * 1-5'
+    - cron: '0 11 1 * *'
   workflow_dispatch:
     inputs:
       as_of_date:
@@ -23,7 +31,7 @@ on:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 300
 
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -51,12 +59,23 @@ jobs:
             AS_OF="${{ inputs.as_of_date }}"
           else
             AS_OF="$(date -u +%F)"
+            # The 1st is a Saturday or Sunday 2 months in 7. KRX publishes no
+            # snapshot then, so roll back to the preceding Friday rather than
+            # ranking against a date with no market cap.
+            DOW="$(date -u -d "$AS_OF" +%u)"   # 1=Mon .. 7=Sun
+            if [ "$DOW" -ge 6 ]; then
+              AS_OF="$(date -u -d "$AS_OF - $((DOW - 5)) days" +%F)"
+            fi
           fi
           echo "as_of=$AS_OF" >> "$GITHUB_OUTPUT"
-          echo "year=$(date -u +%Y)" >> "$GITHUB_OUTPUT"
-          # Trailing window for the marcap backfill: covers holidays / any
-          # missed runs. --resume keeps it cheap (skips days already filled).
-          echo "start=$(date -u -d "$AS_OF - 10 days" +%F)" >> "$GITHUB_OUTPUT"
+          # Derive the year from AS_OF, not from today: a run on the 1st of
+          # January rolls back into December and must ask DART for that year.
+          echo "year=$(date -u -d "$AS_OF" +%Y)" >> "$GITHUB_OUTPUT"
+          # Trailing window for the marcap backfill. On a monthly cadence this
+          # has to span the whole gap since the last run or the daily marcap
+          # series ends up with ~30-day holes. --resume keeps it cheap (skips
+          # days already filled).
+          echo "start=$(date -u -d "$AS_OF - 40 days" +%F)" >> "$GITHUB_OUTPUT"
 
       # ----- Step 1: point-in-time market cap (FinanceData/marcap dataset) -----
       # Source switched fdr -> historical (Aug 2026): Naver's fchart endpoint
@@ -105,7 +124,7 @@ jobs:
       # ----- Step 3b: USD/KRW exchange rate (for USD display in the UI) -----
       - name: Ingest USD/KRW rate
         working-directory: scripts/python
-        run: python -u ingest_fx.py --days 10
+        run: python -u ingest_fx.py --days 40
         continue-on-error: true   # FX is display-only; don't fail the run
 
       # ----- Step 4: DART new filings (current year, annual + quarterlies) -----
@@ -121,7 +140,7 @@ jobs:
       # ~hours of pointless "no report" polling per run.
       - name: Ingest new DART filings
         working-directory: scripts/python
-        timeout-minutes: 45
+        timeout-minutes: 120
         run: |
           python -u ingest_dart.py \
             --universe "$UNIVERSE" \
@@ -136,8 +155,8 @@ jobs:
       # just those periods, stamping corrected_at so the UI can flag them.
       - name: Refresh corrected DART filings
         working-directory: scripts/python
-        timeout-minutes: 20
-        run: python -u refresh_corrections.py --days 14
+        timeout-minutes: 45
+        run: python -u refresh_corrections.py --days 40
         continue-on-error: true
 
       # ----- Step 5: compute factors -----
